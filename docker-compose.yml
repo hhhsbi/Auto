@@ -9,7 +9,8 @@ services:
     container_name: autoresearch-redis
     restart: unless-stopped
     ports:
-      - "6379:6379"
+      # 只绑定本机，避免 6379 直接暴露到局域网/公网
+      - "127.0.0.1:6379:6379"
     volumes:
       - redis-data:/data
     healthcheck:
@@ -28,13 +29,23 @@ services:
     environment:
       # DeepSeek API Key（必须配置，否则启动报错）
       DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY}
+      # 运行环境：development 保留演示账号；production 强制强密钥+管理员初始密码
+      APP_ENV: ${APP_ENV:-development}
       # Redis 连接（指向上面的 redis 服务）
       REDIS_HOST: redis
       REDIS_PORT: 6379
-      # JWT 密钥（生产环境必须改）
+      # JWT 密钥（生产环境必须改；APP_ENV=production 时弱密钥会拒绝启动）
       JWT_SECRET: ${JWT_SECRET:-dev-secret-change-in-production}
+      # 生产首次启动的管理员密码（APP_ENV=production 且 users 表为空时必填，>=12 位）
+      ADMIN_INITIAL_PASSWORD: ${ADMIN_INITIAL_PASSWORD:-}
+      # 数据目录（SQLite users/audit/ingest 元数据）
+      DATA_DIR: /app/data
       # 联网搜索开关（国内网络建议关）
       ENABLE_WEB_SEARCH: "false"
+      # 代码执行后端：local（默认）/ docker（需要额外挂 docker.sock 或 DinD）
+      CODE_EXEC_BACKEND: ${CODE_EXEC_BACKEND:-local}
+      CODE_EXEC_IMAGE: ${CODE_EXEC_IMAGE:-autoresearch-sandbox:latest}
+      ASK_JOB_WORKERS: ${ASK_JOB_WORKERS:-2}
     depends_on:
       redis:
         condition: service_healthy
@@ -44,6 +55,8 @@ services:
       - ./chroma_data:/app/chroma_data
       - ./uploads:/app/uploads
       - ./data:/app/data
+      # 仅当 CODE_EXEC_BACKEND=docker 且 app 容器内要调用宿主 Docker 时启用：
+      # - /var/run/docker.sock:/var/run/docker.sock
 
 volumes:
   redis-data:

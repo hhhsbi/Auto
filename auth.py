@@ -24,18 +24,41 @@ from fastapi import Depends, HTTPException
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel
 
-# 用户表 CRUD（ingest.py 阶段5 Step 1 新增）
-from ingest import get_user_by_username
-
 load_dotenv()
 
-# JWT 签名密钥：优先环境变量；开发环境给默认值并提示
+# 运行环境：development（默认，允许演示默认值）/ production（强制真实密钥）
+APP_ENV = os.getenv("APP_ENV", "development").strip().lower()
+_DEV_SECRET = "dev-secret-DO-NOT-USE-IN-PRODUCTION"
+_KNOWN_WEAK_SECRETS = {
+    _DEV_SECRET.lower(),
+    "dev-secret-change-in-production",
+    "changeme",
+    "secret",
+    "your-secret-key",
+}
+
+# JWT 签名密钥：生产环境必须显式配置强密钥，否则直接拒绝启动；
+# 开发环境允许默认值并提示，保持原有本地/演示用法不变。
 JWT_SECRET = os.getenv("JWT_SECRET")
-if not JWT_SECRET:
-    JWT_SECRET = "dev-secret-DO-NOT-USE-IN-PRODUCTION"
-    print("[auth] 警告：未配置 JWT_SECRET，使用开发默认密钥（生产环境请在 .env 配置）")
+if APP_ENV in ("production", "prod"):
+    if (not JWT_SECRET
+            or len(JWT_SECRET.strip()) < 32
+            or JWT_SECRET.strip().lower() in _KNOWN_WEAK_SECRETS):
+        raise RuntimeError(
+            "生产环境必须配置 >=32 字符的随机 JWT_SECRET（当前为空、过短或使用了已知默认值）。"
+            " 可在 .env 或容器环境变量中设置，例如：python -c \"import secrets;print(secrets.token_urlsafe(48))\""
+        )
+elif not JWT_SECRET:
+    JWT_SECRET = _DEV_SECRET
+    print("[auth] 警告：未配置 JWT_SECRET，使用开发默认密钥（仅限本地开发，生产请配置）")
+elif len(JWT_SECRET.strip()) < 32:
+    print("[auth] 警告：JWT_SECRET 长度不足 32 字符，建议换成长随机字符串")
 JWT_ALGORITHM = "HS256"
 JWT_EXPIRE_MINUTES = int(os.getenv("JWT_EXPIRE_MINUTES", "120"))
+
+# 用户表 CRUD（ingest.py 阶段5 Step 1 新增）。
+# 放在 JWT 校验之后导入：生产密钥不合法时先报配置错误，不用先加载 embedding 模型。
+from ingest import get_user_by_username  # noqa: E402
 
 
 # ────────────────────────── bcrypt 工具 ──────────────────────────

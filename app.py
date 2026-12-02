@@ -35,11 +35,14 @@ app.py —— AutoResearch 的 FastAPI 服务层
   curl localhost:8000/tasks/<task_id> -H "Authorization: Bearer $TOKEN"
 """
 import hashlib
+import json
 import logging
 import logging.handlers
 import os
 import shutil
 import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 from typing import List, Optional
@@ -52,10 +55,13 @@ from pydantic import BaseModel, Field
 # 索引 docs/ 知识库（幂等，集合非空则跳过）。模型加载约需十几秒，属于启动成本。
 from main import run_research, ENABLE_WEB_SEARCH, MAX_ITERATIONS  # noqa: F401
 from main import run_research_stream, resume_research_stream  # 阶段5 Step 7：SSE 流式 + HITL
+from main import ensure_knowledge_base
 from rag import collection, retrieve
 from ingest import (
     init_db, create_document, create_task, get_task_detail, process_upload,
-    seed_users_if_empty, list_users, create_user, update_user,
+    seed_users_if_empty, reconcile_stale_tasks, list_users, create_user, update_user,
+    create_ask_job, get_ask_job, update_ask_job,
+    reconcile_stale_ask_jobs, _conn,
 )
 from auth import (
     LoginRequest, UserContext, CreateUserRequest, UpdateUserRequest,
@@ -104,8 +110,6 @@ def _log(msg: str, level: str = "info", **kwargs):
 try:
     from slowapi import Limiter
     from slowapi.util import get_remote_address
-    from slowapi.errors import RateLimitExceeded
-    from slowapi.middleware import SlowAPIMiddleware
     HAS_SLOWAPI = True
 except ImportError:
     HAS_SLOWAPI = False
@@ -167,6 +171,69 @@ class AskResponse(BaseModel):
     code_images: List[str] = []  # 代码执行生成的图表路径
     execution_log: str = ""  # 代码执行状态日志
     cache_source: Optional[str] = None  # 阶段4：本次响应来源 "lru"/"redis"/None(重新跑流水线)
+
+
+class AskJobAccepted(BaseModel):
+    job_id: str
+    status: str
+    poll_url: str
+
+
+class AskJobStatus(BaseModel):
+    job_id: str
+    question: str
+    status: str  # queued / processing / completed / failed
+    progress: float
+    result: Optional[AskResponse] = None
+    error: Optional[str] = None
+    created_at: str
+    updated_at: str
+
+
+ASK_JOB_WORKERS = max(1, int(os.getenv("ASK_JOB_WORKERS", "2")))
+_ask_executor = ThreadPoolExecutor(max_workers=ASK_JOB_WORKERS, thread_name_prefix="ask-job")
+
+
+def _run_ask_job(job_id: str, question: str, role: str, department: str,
+                 session_id: Optional[str], history: list, username: str = "") -> None:
+    """后台执行一个异步研究任务；状态/结果落 SQLite，重启后不会“永远 processing”。"""
+    t0 = time.time()
+    try:
+        update_ask_job(job_id, status="processing", progress=5)
+        final_state = run_research(question, role=role, department=department,
+                                   history=history, session_id=session_id)
+        report = final_state.get("final_report") or final_state.get("draft") or ""
+        if not report.strip():
+            raise RuntimeError("流水线结束但未生成有效报告")
+        result = AskResponse(
+            question=question,
+            report=report,
+            sub_questions=final_state.get("sub_questions", []),
+            iteration=final_state.get("iteration", 0),
+            review_score=final_state.get("review_score"),
+            code_images=final_state.get("code_images", []),
+            execution_log=final_state.get("execution_log", ""),
+            cache_source=None,
+        )
+        update_ask_job(job_id, status="completed", progress=100, result=result.model_dump())
+        if session_id:
+            cache_mgr.append_chat(session_id, "user", question)
+            cache_mgr.append_chat(session_id, "assistant", report)
+        seen = sorted({
+            (r.get("metadata") or {}).get("doc_id")
+            for r in final_state.get("search_results", [])
+            if (r.get("metadata") or {}).get("doc_id")
+        })
+        log_audit(username=username, role=role, action="/ask_jobs",
+                  question=question, seen_doc_ids=seen,
+                  iteration=final_state.get("iteration"),
+                  review_score=final_state.get("review_score"),
+                  latency_ms=int((time.time() - t0) * 1000), status_code=200)
+    except Exception as e:
+        update_ask_job(job_id, status="failed", error=f"{type(e).__name__}: {e}")
+        log_audit(username=username, role=role, action="/ask_jobs", question=question,
+                  latency_ms=int((time.time() - t0) * 1000), status_code=500,
+                  error=f"异步任务失败: {e}")
 
 
 class UploadResponse(BaseModel):
@@ -314,7 +381,8 @@ if HAS_SLOWAPI and _limiter is not None:
         Redis 用 INCR + EXPIRE 60s；无 Redis 用进程内 dict（重启即清）。
         """
         path = request.url.path
-        limits = {"ask": 5, "search": 30, "upload": 10}  # path 末段 → 上限/分钟
+        limits = {"ask": 5, "ask_stream": 5, "ask_jobs": 60,
+                  "search": 30, "upload": 10}  # path 末段 → 上限/分钟
         seg = path.strip("/").split("/")[0]  # "/ask" → "ask"
         if seg not in limits:
             return await call_next(request)
@@ -337,10 +405,11 @@ if HAS_SLOWAPI and _limiter is not None:
             # fallback：进程内 dict（多 worker 不共享，但单进程够用）
             count = _local_rate_counter.get(rkey, 0) + 1
             _local_rate_counter[rkey] = count
-            # 简单清理：dict 超过 10000 项时清掉早于当前桶的
+            # 简单清理：dict 超过 10000 项时删掉早于当前桶的
             if len(_local_rate_counter) > 10000:
-                _local_rate_counter = {k: v for k, v in _local_rate_counter.items()
-                                       if k.endswith(f":{bucket}")}
+                stale = [k for k in _local_rate_counter if not k.endswith(f":{bucket}")]
+                for k in stale:
+                    del _local_rate_counter[k]
 
         if count > limit_n:
             _log("限流触发", level="warning", user=user, path=path,
@@ -351,7 +420,7 @@ if HAS_SLOWAPI and _limiter is not None:
             )
         return await call_next(request)
 
-    _log("限流已启用：/ask 5/min、/search 30/min、/upload 10/min（按用户名）")
+    _log("限流已启用：/ask 5/min、/ask_stream 5/min、/ask_jobs 60/min、/search 30/min、/upload 10/min（按用户名）")
 
 
 @app.middleware("http")
@@ -391,9 +460,18 @@ async def _global_exception_middleware(request: Request, call_next):
 
 @app.on_event("startup")
 async def _on_startup():
-    """启动钩子：seed 用户（再次幂等）+ 打日志。"""
+    """启动钩子：索引知识库 + seed 用户（再次幂等）+ 对账中断任务 + 打日志。"""
+    ensure_knowledge_base()
     seed_users_if_empty()
+    reconcile_stale_tasks()
+    reconcile_stale_ask_jobs()
     _log("服务启动", action="startup", chunks=collection.count())
+
+
+@app.on_event("shutdown")
+async def _on_shutdown():
+    """关闭线程池；正在跑的任务会由 SQLite 对账在下次启动标记 failed。"""
+    _ask_executor.shutdown(wait=False)
 
 
 @app.get("/health", response_model=HealthResponse)
@@ -406,6 +484,35 @@ def health() -> HealthResponse:
         web_search_enabled=ENABLE_WEB_SEARCH,
         max_iterations=MAX_ITERATIONS,
     )
+
+
+@app.get("/livez")
+def livez() -> dict:
+    """存活探针：只证明进程还在，不依赖 LLM Key / 向量库。"""
+    return {"status": "ok"}
+
+
+@app.get("/readyz")
+def readyz():
+    """就绪探针：确认 LLM Key 已配置、SQLite 可读；不满足返回 503。"""
+    checks = {
+        "deepseek_key": bool(os.getenv("DEEPSEEK_API_KEY")),
+        "database": False,
+        "knowledge_chunks": 0,
+    }
+    try:
+        with _conn() as conn:
+            conn.execute("SELECT 1").fetchone()
+        checks["database"] = True
+    except Exception:
+        checks["database"] = False
+    try:
+        checks["knowledge_chunks"] = collection.count()
+    except Exception:
+        pass
+    ok = checks["deepseek_key"] and checks["database"]
+    return JSONResponse(status_code=200 if ok else 503,
+                        content={"status": "ready" if ok else "not_ready", **checks})
 
 
 @app.post("/login", response_model=LoginResponse)
@@ -465,7 +572,38 @@ def ask(req: AskRequest, request: Request,
     ua = request.headers.get("user-agent")
     # 阶段5 Step 5：取 session_id + 历史
     session_id = request.headers.get("x-session-id")
+    # 多轮会话归属：同一 session 只允许创建者（或 admin）继续使用，
+    # 防止知道 session_id 的人读取/污染他人对话。
+    if session_id and not cache_mgr.claim_chat(session_id, user.username):
+        raise HTTPException(status_code=403, detail="会话不属于当前用户，已拒绝访问")
     history = cache_mgr.get_chat(session_id) if session_id else []
+
+    # 幂等：单轮 /ask 支持 Idempotency-Key，重复提交直接复用结果，
+    # 同一 key 并发提交返回 409，避免重复跑流水线/重复扣费。
+    idem_key = None
+    if not session_id:
+        raw_idem = request.headers.get("idempotency-key")
+        if raw_idem:
+            idem_key = hashlib.sha1(
+                f"{user.username}|{raw_idem}|{req.question}|{user.role}|{user.department}"
+                .encode("utf-8")
+            ).hexdigest()
+            idem_state, idem_value = cache_mgr.claim_idempotent(idem_key)
+            if idem_state == "busy":
+                raise HTTPException(status_code=409, detail="相同 Idempotency-Key 的请求正在处理中")
+            if idem_state == "cached" and isinstance(idem_value, dict):
+                try:
+                    cached_resp = dict(idem_value)
+                    cached_resp["cache_source"] = "idempotent"
+                    return AskResponse(**cached_resp)
+                except Exception:
+                    # 旧版本/脏数据：释放后重跑
+                    cache_mgr.release_idempotent(idem_key)
+
+    def _finish(response: AskResponse) -> AskResponse:
+        if idem_key:
+            cache_mgr.finish_idempotent(idem_key, response.model_dump())
+        return response
 
     # 1) 先查 /ask 缓存：命中直接返，跳过整个流水线
     # 注意：多轮对话不查缓存——同一 session 不同轮次 history 不同，缓存命中会破坏多轮语义
@@ -490,7 +628,7 @@ def ask(req: AskRequest, request: Request,
                       ip=ip, user_agent=ua,
                       latency_ms=int((time.time()-t0)*1000),
                       status_code=200)
-            return AskResponse(
+            return _finish(AskResponse(
                 question=req.question,
                 report=report,
                 sub_questions=cached_state.get("sub_questions", []),
@@ -499,7 +637,7 @@ def ask(req: AskRequest, request: Request,
                 code_images=cached_state.get("code_images", []),
                 execution_log=cached_state.get("execution_log", ""),
                 cache_source=hit_source,
-            )
+            ))
         # 缓存里 report 为空 → 视为脏数据，继续走流水线重算
 
     # 2) 缓存 miss → 跑完整流水线（含多轮对话历史）
@@ -508,6 +646,8 @@ def ask(req: AskRequest, request: Request,
                                    history=history, session_id=session_id)
     except Exception as e:
         # LLM API 故障、检索异常等统一转成 500，不把堆栈直接暴露给调用方
+        if idem_key:
+            cache_mgr.release_idempotent(idem_key)
         log_audit(username=user.username, role=user.role, action="/ask",
                   question=req.question, ip=ip, user_agent=ua,
                   latency_ms=int((time.time()-t0)*1000),
@@ -517,6 +657,8 @@ def ask(req: AskRequest, request: Request,
     # 评审合格会写 final_report；兜底取草稿，避免极端情况下返回空
     report = final_state.get("final_report") or final_state.get("draft") or ""
     if not report.strip():
+        if idem_key:
+            cache_mgr.release_idempotent(idem_key)
         log_audit(username=user.username, role=user.role, action="/ask",
                   question=req.question, ip=ip, user_agent=ua,
                   latency_ms=int((time.time()-t0)*1000),
@@ -550,7 +692,7 @@ def ask(req: AskRequest, request: Request,
          iteration=final_state.get("iteration"), seen_docs=len(seen),
          session_id=session_id, latency_ms=latency_ms)
 
-    return AskResponse(
+    return _finish(AskResponse(
         question=req.question,
         report=report,
         sub_questions=final_state.get("sub_questions", []),
@@ -559,6 +701,114 @@ def ask(req: AskRequest, request: Request,
         code_images=final_state.get("code_images", []),
         execution_log=final_state.get("execution_log", ""),
         cache_source=None,  # 重新跑流水线（多轮不写缓存）
+    ))
+
+
+@app.post("/ask_jobs", response_model=AskJobAccepted, status_code=202)
+def submit_ask_job(req: AskRequest, request: Request,
+                   user: UserContext = Depends(get_current_user)) -> AskJobAccepted:
+    """提交异步研究任务，立即返回 job_id；用 GET /ask_jobs/{id} 或 SSE 查进度。
+
+    这是 `/ask` 的异步补充，不改变旧接口。支持 `Idempotency-Key`：同一用户 +
+    同一 key + 同一问题重复提交会返回同一个 job_id，不会重复排队。
+    """
+    session_id = request.headers.get("x-session-id")
+    if session_id and not cache_mgr.claim_chat(session_id, user.username):
+        raise HTTPException(status_code=403, detail="会话不属于当前用户，已拒绝访问")
+    history = cache_mgr.get_chat(session_id) if session_id else []
+
+    idem_key = None
+    if not session_id:
+        raw_idem = request.headers.get("idempotency-key")
+        if raw_idem:
+            idem_key = hashlib.sha1(
+                f"{user.username}|job|{raw_idem}|{req.question}|{user.role}|{user.department}"
+                .encode("utf-8")
+            ).hexdigest()
+    job_id, created = create_ask_job(
+        username=user.username, question=req.question,
+        role=user.role, department=user.department, idem_key=idem_key,
+    )
+    if created:
+        try:
+            _ask_executor.submit(
+                _run_ask_job, job_id, req.question, user.role, user.department,
+                session_id, history, user.username,
+            )
+        except Exception as e:
+            update_ask_job(job_id, status="failed", error=f"任务排队失败: {e}")
+            raise HTTPException(status_code=500, detail="异步任务排队失败")
+    job = get_ask_job(job_id)
+    return AskJobAccepted(
+        job_id=job_id,
+        status=(job or {}).get("status", "queued"),
+        poll_url=f"/ask_jobs/{job_id}",
+    )
+
+
+def _job_for_user(job_id: str, user: UserContext) -> dict:
+    job = get_ask_job(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail=f"研究任务不存在: {job_id}")
+    if job["username"] != user.username and user.role != "admin":
+        raise HTTPException(status_code=403, detail="研究任务不属于当前用户，已拒绝访问")
+    return job
+
+
+def _job_payload(job: dict) -> dict:
+    result = None
+    if job.get("result_json"):
+        try:
+            result = AskResponse(**json.loads(job["result_json"])).model_dump()
+        except Exception:
+            result = None
+    return {
+        "job_id": job["job_id"],
+        "question": job["question"],
+        "status": job["status"],
+        "progress": job["progress"],
+        "result": result,
+        "error": job.get("error"),
+        "created_at": job["created_at"],
+        "updated_at": job["updated_at"],
+    }
+
+
+@app.get("/ask_jobs/{job_id}", response_model=AskJobStatus)
+def get_ask_job_status(job_id: str, user: UserContext = Depends(get_current_user)) -> AskJobStatus:
+    """查询异步研究任务状态/结果（仅本人或 admin）。"""
+    job = _job_for_user(job_id, user)
+    return AskJobStatus(**_job_payload(job))
+
+
+@app.get("/ask_jobs/{job_id}/events")
+def stream_ask_job(job_id: str, user: UserContext = Depends(get_current_user)):
+    """SSE 推送异步任务状态；服务端轮询 SQLite，客户端不必自己轮询。"""
+    _job_for_user(job_id, user)
+
+    def generate():
+        last = ""
+        for _ in range(1800):  # 最多 30 分钟
+            job = get_ask_job(job_id)
+            if job is None:
+                yield 'data: {"type":"error","message":"任务不存在"}\n\n'
+                return
+            payload = _job_payload(job)
+            raw = json.dumps(payload, ensure_ascii=False)
+            if raw != last:
+                last = raw
+                yield f"data: {raw}\n\n"
+            if job["status"] in ("completed", "failed"):
+                return
+            yield ": heartbeat\n\n"
+            time.sleep(1)
+        yield 'data: {"type":"error","message":"任务超时未完成"}\n\n'
+
+    return StreamingResponse(
+        generate(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "Connection": "keep-alive",
+                 "X-Accel-Buffering": "no"},
     )
 
 
@@ -823,6 +1073,8 @@ def get_session(session_id: str, user: UserContext = Depends(get_current_user)) 
 
       curl http://127.0.0.1:8000/sessions/sess1 -H "Authorization: Bearer <token>"
     """
+    if not cache_mgr.can_access_chat(session_id, user.username, user.role):
+        raise HTTPException(status_code=403, detail="会话不属于当前用户，已拒绝访问")
     history = cache_mgr.get_chat(session_id)
     return {"session_id": session_id, "total": len(history), "history": history}
 
@@ -830,10 +1082,12 @@ def get_session(session_id: str, user: UserContext = Depends(get_current_user)) 
 @app.delete("/sessions/{session_id}")
 def clear_session(session_id: str, user: UserContext = Depends(get_current_user)) -> dict:
     """
-    清空对话历史（需登录）：
+    清空对话历史（需登录，仅本人或 admin）：
 
       curl -X DELETE http://127.0.0.1:8000/sessions/sess1 -H "Authorization: Bearer <token>"
     """
+    if not cache_mgr.can_access_chat(session_id, user.username, user.role):
+        raise HTTPException(status_code=403, detail="会话不属于当前用户，已拒绝访问")
     cleared = cache_mgr.clear_chat(session_id)
     return {
         "session_id": session_id,
@@ -881,9 +1135,16 @@ def ask_stream(req: AskStreamRequest, request: Request,
 
     t0 = time.time()
     session_id = request.headers.get("x-session-id")
+    if session_id and not cache_mgr.claim_chat(session_id, user.username):
+        raise HTTPException(status_code=403, detail="会话不属于当前用户，已拒绝访问")
     history = cache_mgr.get_chat(session_id) if session_id else []
     ip = request.client.host if request.client else None
     ua = request.headers.get("user-agent")
+
+    # HITL 线程归属：thread_id 由服务端生成并绑定用户，resume 时校验，
+    # 避免拿到 thread_id 的第三方继续/污染他人的研究线程。
+    thread_id = f"run-{uuid.uuid4().hex}"
+    cache_mgr.claim_thread(thread_id, user.username)
 
     def generate():
         final_report = ""
@@ -895,6 +1156,7 @@ def ask_stream(req: AskStreamRequest, request: Request,
                 history=history,
                 session_id=session_id,
                 hitl=req.hitl,
+                thread_id=thread_id,
             ):
                 yield sse_chunk
                 # 从 done 事件提取 final_report（用于审计 + 会话历史）
@@ -908,12 +1170,18 @@ def ask_stream(req: AskStreamRequest, request: Request,
             err = _json.dumps({"type": "error", "message": str(e)},
                               ensure_ascii=False)
             yield f"data: {err}\n\n"
+        finally:
+            # 非 HITL 或已正常结束的线程立即释放；HITL 暂停期间保留到 resume。
+            if not req.hitl or final_report:
+                cache_mgr.clear_thread(thread_id)
 
         # 流式完成后：审计日志 + 会话历史追加（即使出错也记录）
         latency_ms = int((time.time() - t0) * 1000)
+        # HITL 暂停是正常业务状态，不应记成 500。
+        status_code = 200 if final_report else (202 if req.hitl else 500)
         log_audit(username=user.username, role=user.role, action="/ask_stream",
                   question=req.question, ip=ip, user_agent=ua,
-                  latency_ms=latency_ms, status_code=200 if final_report else 500)
+                  latency_ms=latency_ms, status_code=status_code)
         if final_report and session_id:
             cache_mgr.append_chat(session_id, "user", req.question)
             cache_mgr.append_chat(session_id, "assistant", final_report)
@@ -947,34 +1215,50 @@ def resume_stream(req: ResumeRequest, request: Request,
     import json as _json
     session_id = request.headers.get("x-session-id")
 
+    # 线程必须存在且属于当前用户（admin 可代管），避免 IDOR/线程劫持。
+    owner = cache_mgr.get_thread_owner(req.thread_id)
+    if owner is None:
+        raise HTTPException(status_code=404, detail="研究线程不存在或已过期，请重新发起")
+    if owner != user.username and user.role != "admin":
+        raise HTTPException(status_code=403, detail="研究线程不属于当前用户，已拒绝访问")
+    if session_id and not cache_mgr.can_access_chat(session_id, user.username, user.role):
+        raise HTTPException(status_code=403, detail="会话不属于当前用户，已拒绝访问")
+
     def generate():
         final_report = ""
         original_question = ""
-        for sse_chunk in resume_research_stream(
-            thread_id=req.thread_id,
-            user_sub_questions=req.sub_questions,
-        ):
-            yield sse_chunk
-            if '"type"' in sse_chunk and '"done"' in sse_chunk:
-                try:
-                    data = _json.loads(sse_chunk.replace("data: ", "").strip())
-                    final_report = data.get("final_report", "")
-                except Exception:
-                    pass
+        try:
+            for sse_chunk in resume_research_stream(
+                thread_id=req.thread_id,
+                user_sub_questions=req.sub_questions,
+            ):
+                yield sse_chunk
+                if '"type"' in sse_chunk and '"done"' in sse_chunk:
+                    try:
+                        data = _json.loads(sse_chunk.replace("data: ", "").strip())
+                        final_report = data.get("final_report", "")
+                    except Exception:
+                        pass
+        except Exception as e:
+            err = _json.dumps({"type": "error", "message": str(e)},
+                              ensure_ascii=False)
+            yield f"data: {err}\n\n"
 
         # HITL resume 完成后：把原始问题 + 最终报告追加到会话历史
-        if final_report and session_id:
-            # 从 graph state 取原始问题（resume 时 graph 已有 research_question）
-            try:
-                from main import _get_streaming_graph
-                graph = _get_streaming_graph()
-                state = graph.get_state({"configurable": {"thread_id": req.thread_id}})
-                original_question = state.values.get("research_question", "")
-            except Exception:
-                pass
-            if original_question:
-                cache_mgr.append_chat(session_id, "user", original_question)
-            cache_mgr.append_chat(session_id, "assistant", final_report)
+        if final_report:
+            if session_id:
+                # 从 graph state 取原始问题（resume 时 graph 已有 research_question）
+                try:
+                    from main import _get_streaming_graph
+                    graph = _get_streaming_graph()
+                    state = graph.get_state({"configurable": {"thread_id": req.thread_id}})
+                    original_question = state.values.get("research_question", "")
+                except Exception:
+                    pass
+                if original_question:
+                    cache_mgr.append_chat(session_id, "user", original_question)
+                cache_mgr.append_chat(session_id, "assistant", final_report)
+            cache_mgr.clear_thread(req.thread_id)
 
     return StreamingResponse(
         generate(),

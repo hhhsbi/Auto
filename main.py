@@ -1,3 +1,5 @@
+import ast
+import json
 import os
 import subprocess
 import tempfile
@@ -5,6 +7,7 @@ import shutil
 import time
 import re
 import sys
+import uuid
 from typing import List, Dict, Any, Optional, Literal, TypedDict
 from pathlib import Path
 
@@ -22,11 +25,13 @@ from tracing import traceable, wrap_openai, add_run_metadata, setup_tracing
 
 # 项目根目录（绝对路径），保证从任何工作目录运行都能正确定位 docs/outputs。
 BASE_DIR = Path(__file__).resolve().parent
+# 进程内审计 runner（详见 sandbox_runner.py）；不是 OS 沙箱，但能挡住外联/改项目文件。
+SANDBOX_RUNNER = BASE_DIR / "sandbox_runner.py"
 
 load_dotenv()
+# 不在 import 时强制要求 API Key：/health、配置校验、单测都应能在无 Key 环境启动。
+# 第一次真正调用 LLM 时才校验并创建客户端。
 DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY")
-if not DEEPSEEK_API_KEY:
-    raise ValueError("DEEPSEEK_API_KEY environment variable not set")
 
 # 初始化 LangSmith 追踪开关（配置了 LANGCHAIN_API_KEY 才真正开启）
 setup_tracing()
@@ -35,16 +40,28 @@ setup_tracing()
 # 网络可用时设环境变量 ENABLE_WEB_SEARCH=true，即可开启"本地知识库 + 联网"双路检索。
 ENABLE_WEB_SEARCH = os.getenv("ENABLE_WEB_SEARCH", "false").lower() == "true"
 
-# 反思循环最大迭代轮次（防止无限循环；评估时设为 1 即为"无反思"基线）
-MAX_ITERATIONS = 3
-# 阶段5 Step 6：动态规划迭代上限，防止 reflection_planner 无限追加子问题
-MAX_PLANNER_ITERATIONS = 2
+# 代码执行开关：默认开启以保持原有“代码分析/绘图”能力；
+# 不需要该能力的部署可设 ENABLE_CODE_EXEC=false 直接关闭执行器。
+ENABLE_CODE_EXEC = os.getenv("ENABLE_CODE_EXEC", "true").strip().lower() not in {
+    "0", "false", "no", "off",
+}
+# 执行器后端：local=本机受限进程（默认，兼容开发）；docker=无网络容器（生产推荐）。
+CODE_EXEC_BACKEND = os.getenv("CODE_EXEC_BACKEND", "local").strip().lower()
+CODE_EXEC_IMAGE = os.getenv("CODE_EXEC_IMAGE", "autoresearch-sandbox:latest")
 
-# 确保本地知识库已索引（幂等：集合里已有数据则跳过；docs 目录不存在则提示）
-try:
-    index_documents(str(BASE_DIR / "docs"))
-except FileNotFoundError:
-    print("提示：./docs 目录不存在，本地检索将返回空结果。")
+# 反思循环最大迭代轮次（防止无限循环；评估时设 MAX_ITERATIONS=1 即为"无反思"基线）
+MAX_ITERATIONS = max(1, int(os.getenv("MAX_ITERATIONS", "3")))
+# 阶段5 Step 6：动态规划迭代上限，防止 reflection_planner 无限追加子问题
+MAX_PLANNER_ITERATIONS = max(0, int(os.getenv("MAX_PLANNER_ITERATIONS", "2")))
+
+# 本地知识库索引改为显式初始化：import 时不加载 embedding/不扫描 docs，
+# 避免 /health、配置校验和单测被十几秒的模型下载/加载拖慢。
+# app.py 启动、CLI 入口和评估脚本会调用 ensure_knowledge_base()。
+def ensure_knowledge_base():
+    try:
+        index_documents(str(BASE_DIR / "docs"))
+    except FileNotFoundError:
+        print("提示：./docs 目录不存在，本地检索将返回空结果。")
 
 
 class ResearchState(TypedDict):
@@ -84,17 +101,29 @@ class ResearchState(TypedDict):
     intent: str
 
 
-# LLM 客户端模块级复用（原来每次调用新建一个）；
-# wrap_openai 让每次 LLM 调用的 token 用量自动上报到 LangSmith
-_llm_client = wrap_openai(openai.OpenAI(
-    api_key=DEEPSEEK_API_KEY,              # 修复：原来误写成字符串 "DEEPSEEK_API_KEY"
-    base_url="https://api.deepseek.com",   # 修复：原来误写成 deepseed.com
-))
+# LLM 客户端延迟创建（首次调用时）；wrap_openai 让 token 用量自动上报 LangSmith。
+# timeout + max_retries：单次调用最多等 60s，连接错误/429/5xx 由 SDK 自动重试 2 次。
+_llm_client = None
+
+
+def get_llm_client():
+    global _llm_client
+    if _llm_client is None:
+        api_key = os.getenv("DEEPSEEK_API_KEY")
+        if not api_key:
+            raise RuntimeError("DEEPSEEK_API_KEY environment variable not set（调用 LLM 前必须配置）")
+        _llm_client = wrap_openai(openai.OpenAI(
+            api_key=api_key,
+            base_url="https://api.deepseek.com",
+            timeout=60.0,
+            max_retries=2,
+        ))
+    return _llm_client
 
 
 @traceable(name="call_llm", run_type="llm")
 def call_llm(prompt: str) -> str:
-    response = _llm_client.chat.completions.create(
+    response = get_llm_client().chat.completions.create(
         model="deepseek-chat",
         messages=[{"role": "user", "content": prompt}],  # 修复：原来误写成 "context"
         temperature=0.3,
@@ -102,60 +131,303 @@ def call_llm(prompt: str) -> str:
     return response.choices[0].message.content
 
 
+# ────────────────────────── 代码执行安全约束 ──────────────────────────
+# 注意：这不是操作系统级沙箱。它做四件事降低风险：
+#   1) AST 白名单：只允许数据分析常用模块，禁止 os/sys/subprocess/socket 等；
+#   2) 环境变量白名单：不把 .env 里的 JWT_SECRET / LANGCHAIN_API_KEY 带进子进程；
+#   3) 超时杀进程树 + POSIX 资源上限；
+#   4) 输出文件类型/大小/数量白名单。
+# 真正的高安全部署仍应把执行器放进无网络容器（见 README 的后续建议）。
+_ALLOWED_IMPORTS = {
+    "pandas", "numpy", "matplotlib", "math", "statistics", "json", "csv",
+    "datetime", "random", "re", "collections", "itertools", "functools",
+    "decimal", "fractions", "typing", "dataclasses", "warnings", "string",
+    "textwrap", "heapq", "bisect", "copy", "enum", "uuid", "hashlib",
+    "base64", "calendar", "zoneinfo",
+}
+_BLOCKED_NAMES = {
+    "open", "eval", "exec", "compile", "__import__", "input", "breakpoint",
+    "globals", "locals", "vars", "dir", "getattr", "setattr", "delattr",
+    "help", "exit", "quit", "memoryview", "object", "type", "super",
+}
+_BLOCKED_ATTRS = {
+    "__builtins__", "__globals__", "__subclasses__", "__mro__", "__code__",
+    "__reduce__", "__reduce_ex__", "__getattribute__", "__dict__",
+}
+_ALLOWED_OUTPUT_EXTS = {".png", ".jpg", ".jpeg", ".svg", ".csv", ".json", ".txt", ".md"}
+_MAX_OUTPUT_FILES = 20
+_MAX_OUTPUT_BYTES = 5 * 1024 * 1024
+_MAX_LOG_CHARS = 20000
+
+
+def _strip_code_fences(text: str) -> str:
+    """去掉模型常见的 ```python 包裹；没有包裹时原样返回。"""
+    text = (text or "").strip()
+    m = re.search(r"```(?:python|py)?\s*\n?(.*?)```", text, re.DOTALL | re.IGNORECASE)
+    if m:
+        return m.group(1).strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```[^\n]*\n?", "", text)
+        if text.rstrip().endswith("```"):
+            text = text.rstrip()[:-3]
+    return text.strip()
+
+
+def _looks_like_external_path(value: str) -> bool:
+    """拦截明显的绝对路径/URL/目录穿越字符串，降低读取 .env、外联的风险。"""
+    s = value.strip().lower()
+    if not s:
+        return False
+    if s.startswith(("http://", "https://", "ftp://", "file://")):
+        return True
+    if re.match(r"^[a-z]:[\\/]", s):
+        return True
+    if s.startswith(("\\\\", "/etc/", "/proc/", "/sys/", "/root/", "/home/")):
+        return True
+    if "..\\" in s or "../" in s:
+        return True
+    return False
+
+
+def _validate_generated_code(code: str) -> Optional[str]:
+    """AST 静态校验；返回错误信息，None 表示通过。"""
+    try:
+        tree = ast.parse(code)
+    except SyntaxError as e:
+        return f"代码语法错误: {e.msg} (line {e.lineno})"
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                root = alias.name.split(".")[0]
+                if root not in _ALLOWED_IMPORTS:
+                    return f"禁止导入模块: {alias.name}"
+        elif isinstance(node, ast.ImportFrom):
+            if node.level:
+                return "禁止相对导入"
+            root = (node.module or "").split(".")[0]
+            if root not in _ALLOWED_IMPORTS:
+                return f"禁止导入模块: {node.module}"
+        elif isinstance(node, ast.Name):
+            if node.id in _BLOCKED_NAMES or (node.id.startswith("__") and node.id.endswith("__")):
+                return f"禁止使用名称: {node.id}"
+        elif isinstance(node, ast.Attribute):
+            if node.attr in _BLOCKED_ATTRS or (node.attr.startswith("__") and node.attr.endswith("__")):
+                return f"禁止访问属性: {node.attr}"
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+            if _looks_like_external_path(node.value):
+                return f"禁止访问外部路径/URL: {node.value[:80]}"
+    return None
+
+
+def _sandbox_env(tmp_path: Path) -> dict:
+    """只带运行 Python/绘图所需的非敏感环境变量，绝不继承 .env 里的密钥。"""
+    tmp = str(tmp_path)
+    env = {
+        "PATH": os.environ.get("PATH", ""),
+        "PYTHONPATH": "",
+        "PYTHONIOENCODING": "utf-8",
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "PYTHONHASHSEED": "0",
+        "MPLBACKEND": "Agg",
+        "MPLCONFIGDIR": str(tmp_path / ".mpl"),
+        "HOME": tmp,
+        "TMP": tmp,
+        "TEMP": tmp,
+        "TMPDIR": tmp,
+        "LANG": "C.UTF-8",
+        "LC_ALL": "C.UTF-8",
+        "OMP_NUM_THREADS": "1",
+        "OPENBLAS_NUM_THREADS": "1",
+        "MKL_NUM_THREADS": "1",
+        "NUMEXPR_NUM_THREADS": "1",
+    }
+    # Windows 上 Python/Matplotlib 需要这些系统变量；它们不含业务密钥。
+    for key in ("SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT",
+                "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE"):
+        if key in os.environ:
+            env[key] = os.environ[key]
+    return env
+
+
+def _kill_process_tree(proc: subprocess.Popen) -> None:
+    """超时后杀掉整个进程树，避免子进程继续跑/继续联网。"""
+    try:
+        if os.name == "nt":
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5,
+            )
+        else:
+            import signal
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+
+
+def _docker_command(tmp_path: Path, container_name: str) -> List[str]:
+    """构造无网络容器命令；抽出来便于单测检查安全参数。"""
+    return [
+        "docker", "run", "--rm",
+        "--name", container_name,
+        "--network", "none",
+        "--read-only",
+        "--tmpfs", "/tmp:rw,noexec,nosuid,size=64m",
+        "--memory", "512m",
+        "--cpus", "1",
+        "--pids-limit", "128",
+        "--cap-drop", "ALL",
+        "--security-opt", "no-new-privileges",
+        "--user", "0",
+        "--volume", f"{tmp_path}:/work:rw",
+        "--workdir", "/work",
+        "--env", "MPLBACKEND=Agg",
+        "--env", "HOME=/work",
+        "--env", "MPLCONFIGDIR=/work/.mpl",
+        CODE_EXEC_IMAGE,
+        "python", "-I", "-B", "script.py",
+    ]
+
+
 @traceable(name="execute_python_code", run_type="tool")
 def execute_python_code(code: str, timeout_sec: int = 10) -> dict:
-    with tempfile.TemporaryDirectory() as tmpdir:
+    """在受限子进程中执行 LLM 生成的 Python 代码。
+
+    安全边界是“降低风险”而不是“绝对隔离”：AST 白名单 + 环境变量白名单 +
+    超时杀进程树 + 输出白名单。高安全场景请配合无网络容器运行。
+    """
+    if not ENABLE_CODE_EXEC:
+        return {
+            "success": False, "stdout": "", "stderr": "代码执行已禁用（ENABLE_CODE_EXEC=false）",
+            "generated_files": [], "elapsed": 0.0,
+        }
+
+    code = _strip_code_fences(code)
+    validation_error = _validate_generated_code(code)
+    if validation_error:
+        return {
+            "success": False, "stdout": "", "stderr": f"安全校验拒绝执行: {validation_error}",
+            "generated_files": [], "elapsed": 0.0,
+        }
+
+    start = time.time()
+    with tempfile.TemporaryDirectory(prefix="autoresearch_exec_") as tmpdir:
         tmp_path = Path(tmpdir)
         script_path = tmp_path / "script.py"
         script_path.write_text(code, encoding="utf-8")
         output_dir = BASE_DIR / "outputs"
         output_dir.mkdir(exist_ok=True)
-        cmd = [sys.executable, "-I", str(script_path)]  # 用当前解释器，避免系统 python 不在 PATH
-        env = os.environ.copy()
-        env["DEEPSEEK_API_KEY"] = "1"
-        env["PYTHONPATH"] = ""
-        start = time.time()
+        run_dir = output_dir / f"run-{uuid.uuid4().hex[:8]}"
+        run_dir.mkdir(exist_ok=True)
+        cmd = [sys.executable, "-I", "-B", str(SANDBOX_RUNNER), str(script_path)]
+        env = _sandbox_env(tmp_path)
+        container_name = None
+        if CODE_EXEC_BACKEND == "docker":
+            if not shutil.which("docker"):
+                return {
+                    "success": False, "stdout": "",
+                    "stderr": "CODE_EXEC_BACKEND=docker 但找不到 docker 命令；请安装/启动 Docker。",
+                    "generated_files": [], "elapsed": time.time() - start,
+                }
+            container_name = f"autoresearch-exec-{uuid.uuid4().hex[:12]}"
+            cmd = _docker_command(tmp_path, container_name)
+            # docker CLI 需要宿主 PATH/DOCKER_HOST 等；这些只传给 CLI，不进容器。
+            env = os.environ.copy()
+        elif CODE_EXEC_BACKEND != "local":
+            return {
+                "success": False, "stdout": "",
+                "stderr": f"未知 CODE_EXEC_BACKEND={CODE_EXEC_BACKEND}（可选 local/docker）",
+                "generated_files": [], "elapsed": time.time() - start,
+            }
+
+        popen_kwargs = {
+            "cwd": str(tmp_path),
+            "env": env,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+        }
+        if os.name == "nt":
+            popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        elif CODE_EXEC_BACKEND == "local":
+            popen_kwargs["start_new_session"] = True
+            # 资源上限：CPU/地址空间/文件大小/文件描述符；失败不影响启动。
+            def _limit_resources():
+                try:
+                    import resource
+                    cpu = int(timeout_sec) + 1
+                    resource.setrlimit(resource.RLIMIT_CPU, (cpu, cpu + 1))
+                    resource.setrlimit(resource.RLIMIT_AS, (512 * 1024 * 1024,) * 2)
+                    resource.setrlimit(resource.RLIMIT_FSIZE, (10 * 1024 * 1024,) * 2)
+                    resource.setrlimit(resource.RLIMIT_NOFILE, (64, 64))
+                except Exception:
+                    pass
+            popen_kwargs["preexec_fn"] = _limit_resources
+
         try:
-            result = subprocess.run(
-                cmd,
-                cwd=str(tmp_path),
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=timeout_sec,
-                check = False
-            )
+            proc = subprocess.Popen(cmd, **popen_kwargs)
+        except Exception as e:
+            return {
+                "success": False, "stdout": "", "stderr": f"执行器启动失败: {e}",
+                "generated_files": [], "elapsed": time.time() - start,
+            }
+
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout_sec)
         except subprocess.TimeoutExpired:
-            # 捕获超时异常，直接返回超时结果
+            _kill_process_tree(proc)
+            if container_name:
+                try:
+                    subprocess.run(["docker", "rm", "-f", container_name],
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                   timeout=10, check=False)
+                except Exception:
+                    pass
+            try:
+                stdout, stderr = proc.communicate(timeout=3)
+            except Exception:
+                stdout, stderr = "", ""
             return {
                 "success": False,
-                "stdout": "",
-                "stderr": f"超时 (>{timeout_sec}s)",
+                "stdout": (stdout or "")[:_MAX_LOG_CHARS],
+                "stderr": (stderr or "")[:_MAX_LOG_CHARS] + f"\n超时 (>{timeout_sec}s)，已终止进程树",
                 "generated_files": [],
-                "elapsed": timeout_sec
+                "elapsed": time.time() - start,
             }
         except Exception as e:
-            # 其它异常（如解释器找不到）也不要让整个流程崩溃
             return {
-                "success": False,
-                "stdout": "",
-                "stderr": f"执行出错: {e}",
-                "generated_files": [],
-                "elapsed": 0.0
+                "success": False, "stdout": "", "stderr": f"执行出错: {e}",
+                "generated_files": [], "elapsed": time.time() - start,
             }
+
         generated = []
-        for f in tmp_path.glob("*"):
-            # 排除脚本本身script.py，只拿代码新生成的文件
-            if f.is_file() and f.name != "script.py":
-                dest = output_dir / f.name
-                shutil.copy(f, dest)  # 将临时目录文件复制到outputs持久保存
+        for f in sorted(tmp_path.iterdir()):
+            if len(generated) >= _MAX_OUTPUT_FILES:
+                break
+            # 排除脚本本身、目录和符号链接（防止借链接读取临时目录外文件）
+            if (not f.is_file()) or f.is_symlink() or f.name == "script.py":
+                continue
+            if f.suffix.lower() not in _ALLOWED_OUTPUT_EXTS:
+                continue
+            try:
+                if f.stat().st_size > _MAX_OUTPUT_BYTES:
+                    continue
+                dest = run_dir / f.name
+                shutil.copy2(f, dest)
                 generated.append(str(dest))
+            except OSError:
+                continue
+
         return {
-            "success": result.returncode == 0,  # returncode等于0代表代码运行无报错
-            "stdout": result.stdout,  # print打印输出内容
-            "stderr": result.stderr,  # 报错、警告信息
-            "generated_files": generated,  # 生成的全部文件路径列表
-            "elapsed": time.time() - start  # 代码实际执行耗时，单位秒
+            "success": proc.returncode == 0,
+            "stdout": (stdout or "")[:_MAX_LOG_CHARS],
+            "stderr": (stderr or "")[:_MAX_LOG_CHARS],
+            "generated_files": generated,
+            "elapsed": time.time() - start,
         }
 
 
@@ -275,7 +547,7 @@ def chat_node(state: ResearchState) -> Dict[str, Any]:
         msgs.append({"role": h["role"], "content": h["content"]})
     msgs.append({"role": "user", "content": question})
 
-    response = _llm_client.chat.completions.create(
+    response = get_llm_client().chat.completions.create(
         model="deepseek-chat",
         messages=msgs,
         temperature=0.7,  # 闲聊可以稍微多样
@@ -458,12 +730,14 @@ def code_executor_node(state: ResearchState) -> Dict[str, Any]:
 """
     response = call_llm(prompt).strip()
 
-    # 大模型回复NO_CODE，代表不需要运行代码
-    if response == "NO_CODE":
+    # 大模型回复 NO_CODE（可能带句号/空格），代表不需要运行代码
+    if response.upper().startswith("NO_CODE"):
         return {"code_outputs": [], "code_images": [], "execution_log": "无需代码执行"}
 
-    # 调用隔离执行函数运行AI生成的代码，最长允许运行15秒
-    result = execute_python_code(response, timeout_sec=15)
+    # 去掉模型常见的 ```python 包裹后再做 AST 校验/执行
+    code = _strip_code_fences(response)
+    # 调用加固后的执行函数运行 AI 生成的代码，最长允许运行 15 秒
+    result = execute_python_code(code, timeout_sec=15)
     outputs = []
     # 收集stdout打印输出
     if result["stdout"]:
@@ -474,7 +748,7 @@ def code_executor_node(state: ResearchState) -> Dict[str, Any]:
     # 遍历代码生成出来的文件，区分图表图片和普通文件
     if result["generated_files"]:
         for f in result["generated_files"]:
-            if f.lower().endswith((".png", ".jpg")):
+            if f.lower().endswith((".png", ".jpg", ".jpeg", ".svg")):
                 outputs.append(f"[图表] {f}")
             else:
                 outputs.append(f"[文件] {f}")
@@ -485,7 +759,8 @@ def code_executor_node(state: ResearchState) -> Dict[str, Any]:
     })
     return {
         "code_outputs": outputs,
-        "code_images": [f for f in result["generated_files"] if f.lower().endswith((".png", ".jpg"))],
+        "code_images": [f for f in result["generated_files"]
+                        if f.lower().endswith((".png", ".jpg", ".jpeg", ".svg"))],
         "execution_log": f"耗时 {result['elapsed']:.2f}s，成功: {result['success']}"
     }
 
@@ -553,6 +828,37 @@ def writer_node(state: ResearchState) -> Dict[str, Any]:
     return {"draft": draft}
 
 
+def _extract_review_score(text: str) -> Optional[float]:
+    """从评审输出中提取 0-10 分；兼容半角/全角冒号、x/10、x分、JSON。"""
+    text = text or ""
+    # 优先识别 JSON（如果评审按要求输出结构化结果）
+    if text.lstrip().startswith("{"):
+        try:
+            obj = json.loads(text)
+            for key in ("score", "评分", "review_score"):
+                if key in obj:
+                    value = float(obj[key])
+                    return max(0.0, min(10.0, value))
+        except (json.JSONDecodeError, TypeError, ValueError):
+            pass
+    patterns = (
+        r"评分\s*[:：]\s*(-?\d+(?:\.\d+)?)",
+        r"(-?\d+(?:\.\d+)?)\s*/\s*10\b",
+        r"(-?\d+(?:\.\d+)?)\s*分",
+    )
+    for pattern in patterns:
+        m = re.search(pattern, text)
+        if m:
+            return max(0.0, min(10.0, float(m.group(1))))
+    return None
+
+
+def _invalid_citation_ids(report: str, source_count: int) -> List[int]:
+    """返回报告里越界/不存在的 [来源N] 编号（程序化引用校验）。"""
+    ids = {int(x) for x in re.findall(r"\[来源(\d+)\]", report or "")}
+    return sorted(i for i in ids if i < 1 or i > source_count)
+
+
 @traceable(name="reviewer", run_type="chain")
 def reviewer_node(state: ResearchState) -> Dict[str, Any]:
     """
@@ -592,10 +898,22 @@ def reviewer_node(state: ResearchState) -> Dict[str, Any]:
 修改建议: ...
 """
     response = call_llm(prompt)
-    # 使用正则表达式提取大模型输出中的数字评分
-    score_match = re.search(r"评分:\s*(\d+(?:\.\d+)?)", response)
-    score = float(score_match.group(1)) if score_match else 0.0
+    # 兼容半角/全角冒号、x/10、x分、JSON；解析失败时退回 0 分并记录原因。
+    score = _extract_review_score(response)
     feedback = response.strip()
+    if score is None:
+        score = 0.0
+        feedback += "\n\n[系统校验] 未能从评审输出中解析评分，按 0 分处理，请重写时严格按“评分: X分”格式输出。"
+    source_count = len(state.get("search_results", []))
+    bad_cites = _invalid_citation_ids(draft, source_count)
+    if bad_cites:
+        feedback += (
+            f"\n\n[系统校验] 报告引用了不存在的来源编号 {bad_cites}，"
+            f"当前只有 1~{source_count}；请删除或改引正确来源。"
+        )
+        # 引用越界是硬错误，不允许拿 8 分以上直接定稿。
+        score = min(score, 7.0)
+        add_run_metadata({"引用越界编号": bad_cites})
 
     # 迭代计数自增1
     iteration = state.get("iteration", 0) + 1
@@ -901,7 +1219,7 @@ def run_research_stream(question: str, role: Optional[str] = None,
         msgs.append({"role": "user", "content": question})
 
         full_reply = ""
-        stream = _llm_client.chat.completions.create(
+        stream = get_llm_client().chat.completions.create(
             model="deepseek-chat",
             messages=msgs,
             temperature=0.7,
@@ -1013,6 +1331,7 @@ def resume_research_stream(thread_id: str, user_sub_questions: List[str]):
 
 # ---------------------- 程序入口，脚本直接运行时执行 ----------------------
 if __name__ == "__main__":
+    ensure_knowledge_base()
     graph = build_graph()
     print("=" * 50)
     print("AutoResearch 多智能体深度研究系统")

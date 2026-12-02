@@ -9,8 +9,6 @@ test_router.py —— 意图路由单元测试
   5) 极短消息 → 闲聊
   6) 默认 → 研究
 """
-import pytest
-
 from main import router_node, should_research
 
 

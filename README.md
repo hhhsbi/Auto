@@ -75,17 +75,17 @@ HTTP 接口（FastAPI）→ 文件异步入库 + 切块策略 → LangSmith 监�
 ### 流水线核心
 - **自动问题拆解**：Planner 把大问题拆成可检索的子问题。
 - **向量检索（RAG）**：基于 Chroma + 多语言 Sentence-BERT，按语义检索知识库。
-- **安全代码执行**：子进程 + 临时目录 + 超时控制，隔离运行 LLM 生成的 Python（pandas/matplotlib）。
+- **受限代码执行**：子进程 + 临时目录 + 超时杀进程树 + AST 白名单 + 环境变量白名单 + 输出文件白名单 + `sandbox_runner` 进程内审计（阻断网络/子进程/写临时目录外/读敏感路径）；可运行 pandas/matplotlib，但**不是 OS 级沙箱**，高安全场景仍建议放进无网络容器。
 - **反思循环**：Reviewer 给报告打分并检查引用真实性，不合格则打回 Writer 重写，最多 3 轮。
 - **带引用输出**：报告事实标注来源编号，可追溯。
-- **可量化评估**：内置 10 道跨领域测试题 + 引用准确率/答案质量评估脚本。
+- **可量化评估**：内置 20 道跨领域测试题 + 引用准确率/答案质量评估脚本。
 
 ### 生产级能力（5 阶段演进产出）
 - **HTTP 服务（阶段 0）**：FastAPI + pydantic 模型校验；`/ask` `/upload` `/health` `/login` `/search` `/tasks` `/cache/*` 接口齐备。
-- **文件异步入库（阶段 1）**：`/upload` 收到文件立即返 202 + task_id，后台 BackgroundTasks 完成「解析→切块→向量化→入库」；固定长度滑动窗口切块（500 字 + 50 字重叠，尾部回退到段落/句号边界）；`/tasks/{id}` 查进度；SQLite 元信息表；doc_id 用内容 sha256 实现幂等。
+- **文件异步入库（阶段 1）**：`/upload` 收到文件立即返 202 + task_id，后台 BackgroundTasks 完成「解析→切块→向量化→staging 入库→切换正式 doc_id→删旧块」；固定长度滑动窗口切块（500 字 + 50 字重叠，尾部回退到段落/句号边界）；`/tasks/{id}` 查进度；SQLite 元信息表；doc_id 用内容 sha256 实现幂等；索引失败保留旧版本。
 - **LangSmith 监控（阶段 2）**：全节点 `@traceable`；`call_llm` 的 token 用量自动上报；关键节点采集检索召回/执行耗时/评审得分/用户角色；两层优雅降级（未装包/未配 key 不影响业务）。
 - **RBAC 权限控制（阶段 3）**：JWT 鉴权；文档入库打 `allowed_roles`/`allowed_departments` 列表标签；Chroma `where` 先筛再排（top_k 只在有权看范围内算）；不同角色同题检索结果不同；上传仅 admin。
-- **二级缓存与失效（阶段 4）**：一级 `cachetools.TTLCache` + 二级 Redis（未启降级）；key 含 role/model_version/top_k（权限/模型变更自然失效）；**反向索引**实现按 doc_id 精确失效；`DELETE /cache/clear` 手动清；TTL 5 分钟兜底。
+- **二级缓存与失效（阶段 4）**：一级 `cachetools.TTLCache` + 二级 Redis（未启降级）；retrieve key 含 role/department/model_version/top_k（权限/模型变更自然失效，且同角色跨部门不共享缓存）；**反向索引**实现按 doc_id 精确失效；`DELETE /cache/clear` 手动清；TTL 5 分钟兜底。
 
 ## 技术栈
 
@@ -99,7 +99,7 @@ HTTP 接口（FastAPI）→ 文件异步入库 + 切块策略 → LangSmith 监�
 - **缓存**：Redis（redis-py，protocol=2 兼容 5.x）+ cachetools.TTLCache
 - **监控**：langsmith（@traceable + wrap_openai，未配 key 优雅降级）
 - **元信息**：SQLite（stdlib sqlite3，documents/tasks 两表）
-- **数据分析**：pandas / numpy / matplotlib（代码执行沙箱内）
+- **数据分析**：pandas / numpy / matplotlib（受限子进程内）
 
 ## 目录结构
 
@@ -112,7 +112,7 @@ agent_AutoResearch/
 ├── ingest.py            # 文件异步入库管道：SQLite 元信息 + 后台切块向量化
 ├── tracing.py           # LangSmith 监控封装：@traceable/wrap_openai 统一导出 + 优雅降级
 ├── cache.py             # 两级缓存管理器：LRU + Redis + 反向索引精确失效
-├── eval/                # 评估：10 道测试题 + 评估脚本 + 对比模板
+├── eval/                # 评估：20 道测试题 + 评估脚本 + 对比模板
 │   ├── test_questions.py
 │   ├── evaluate.py
 │   └── results_template.md
@@ -139,6 +139,8 @@ agent_AutoResearch/
 
 ```bash
 pip install -r requirements.txt
+# 跑测试再加：
+pip install -r requirements-dev.txt
 ```
 
 ### 2. 配置密钥
@@ -146,17 +148,52 @@ pip install -r requirements.txt
 新建 `.env` 文件（已在 `.gitignore`，不要上传 Git）：
 
 ```bash
+# 运行环境：development 允许演示账号/默认密钥；production 强制强密钥和管理员初始密码
+APP_ENV=development
+
 DEEPSEEK_API_KEY=你的密钥             # 必填，调 LLM 用
-JWT_SECRET=你的随机字符串              # 建议配，未配会用开发密钥（启动有警告）
+JWT_SECRET=你的随机字符串              # 开发可留空；生产必须 >=32 字符随机串
+# ADMIN_INITIAL_PASSWORD=...          # APP_ENV=production 且 users 表为空时必填（>=12 位）
+
 LANGCHAIN_API_KEY=ls_xxx              # 可选，配了开 LangSmith 监控，不配自动降级
 LANGCHAIN_PROJECT=AutoResearch        # 可选
 REDIS_HOST=127.0.0.1                  # 可选，默认 127.0.0.1:6379
 REDIS_PORT=6379
+# DATA_DIR=./data                     # 可选，SQLite 元数据目录；容器里通常 /app/data
+# ENABLE_CODE_EXEC=true               # 可选，代码执行开关；不需要绘图/计算时设 false
+# CODE_EXEC_BACKEND=local             # local（默认）/ docker（无网络容器，生产推荐）
+# CODE_EXEC_IMAGE=autoresearch-sandbox:latest
+# ASK_JOB_WORKERS=2                   # /ask_jobs 后台线程数
 ```
+
+> **生产模式（APP_ENV=production）会拒绝启动，除非**：`JWT_SECRET` 至少 32 字符且不是已知默认值；`users` 表为空时提供 `ADMIN_INITIAL_PASSWORD`（>=12 位）。这样默认口令/默认密钥不会悄悄上线。
 
 ### 3. 启动 Redis（可选，阶段 4 缓存用）
 
 未装 Redis 也能跑——cache 模块连不上自动降级到只用一级 LRU，不影响业务。
+
+### 3.1 构建代码执行沙箱（可选，生产推荐）
+
+```bash
+docker build -t autoresearch-sandbox:latest -f sandbox/Dockerfile sandbox
+# 然后在 .env 设 CODE_EXEC_BACKEND=docker
+# 若 Docker Hub 不可达，可换镜像源：
+# docker build -t autoresearch-sandbox:latest \
+#   --build-arg BASE_IMAGE=docker.m.daocloud.io/library/python:3.11-slim \
+#   -f sandbox/Dockerfile sandbox
+```
+
+容器运行时由 `main.execute_python_code` 强制 `--network none --read-only --cap-drop ALL --pids-limit 128 --memory 512m`；local 模式保留给本地开发/演示。
+
+### 3.2 知识库 token 级重切（可选，质量优化）
+
+现有块是 500 字符切块，Embedding 默认 256 token 可能截断尾部。迁移脚本会按 token
+重切已入库块（保留 source/doc_id/权限标签），确认前先备份 `chroma_data/`：
+
+```bash
+python scripts/reindex_tokens.py              # dry-run，看旧块 -> 新块数量
+python scripts/reindex_tokens.py --apply      # 真正重切并替换
+```
 
 ### 4. 启动服务（三选一）
 
@@ -164,7 +201,7 @@ REDIS_PORT=6379
 
 ```bash
 uvicorn app:app --reload --port 8000
-# 首次启动等十几秒加载 embedding 模型 + 索引 docs/ 知识库
+# 首次启动若知识库为空会加载 embedding 模型并索引 docs/；已索引时启动只做配置/DB 检查。
 ```
 
 看到 `Application startup complete.` 就绪。
@@ -183,7 +220,7 @@ python main.py
 python eval/evaluate.py
 ```
 
-跑 10 道跨领域测试题，输出引用准确率/答案质量。
+跑 20 道跨领域测试题，输出引用准确率/答案质量。
 
 ### 5. 用接口（HTTP 模式启动后）
 
@@ -239,12 +276,30 @@ curl -X DELETE http://127.0.0.1:8000/cache/clear -H "Authorization: Bearer <toke
 |------|------|------|------|
 | POST | `/login` | 无 | 用户名密码换 JWT |
 | GET | `/health` | 无 | 健康检查（知识库块数/联网开关/迭代轮数） |
-| POST | `/ask` | 登录 | 同步跑完整研究流水线（1~3 分钟），检索范围按 JWT 角色过滤 |
+| GET | `/livez` | 无 | 存活探针（不依赖 Key/模型） |
+| GET | `/readyz` | 无 | 就绪探针（Key + SQLite；未就绪 503） |
+| POST | `/ask` | 登录 | 同步跑完整研究流水线（1~3 分钟），检索范围按 JWT 角色过滤；可选 `Idempotency-Key` 头防重复执行 |
+| POST | `/ask_jobs` | 登录 | 提交异步研究任务，立即返回 202 + job_id；支持 `Idempotency-Key` |
+| GET | `/ask_jobs/{id}` | 登录 | 查异步任务状态/结果（仅本人或 admin） |
+| GET | `/ask_jobs/{id}/events` | 登录 | SSE 推送异步任务进度 |
 | POST | `/search` | 登录 | 直接检索知识库，专用于验证「不同角色同题检索结果不同」 |
 | POST | `/upload` | 仅 admin | 上传知识库文件，立即返 task_id；查询参数 `roles`/`departments` 打权限标签 |
 | GET | `/tasks/{id}` | 登录 | 查文件处理进度/状态 |
 | GET | `/cache/stats` | 登录 | 看缓存规模（lru_size/redis_enabled/model_version 等） |
 | DELETE | `/cache/clear` | 仅 admin | 全量清缓存（LRU + Redis） |
+
+> `/ask` 支持 `Idempotency-Key` 请求头：同一个 key + 同一问题重放会直接返回上次结果（`cache_source=idempotent`）；同一 key 并发提交返回 409，失败会释放占位，可安全重试。
+> 长任务建议用 `/ask_jobs`：立即拿 job_id，再轮询或订阅 SSE；旧 `/ask` 保持同步兼容。
+> 无 `DEEPSEEK_API_KEY` 也能启动并访问 `/health`；只有真正调用 LLM 的接口会报配置错误。
+
+## 单元测试
+
+```bash
+pytest tests/ -q
+# 当前：108 passed（含缓存权限维度、会话/HITL 归属、代码执行安全/审计、评审解析与引用校验、入库 staging、幂等、探针、异步任务）
+```
+
+> 不需要真实 LLM Key；测试会 mock 用户表、用 `DEEPSEEK_API_KEY=test-key-not-real` 导入模块。首次运行仍需本地有 embedding 模型缓存（`sentence-transformers`）。
 
 ## 验收脚本（持续回归资产）
 
@@ -260,7 +315,7 @@ curl -X DELETE http://127.0.0.1:8000/cache/clear -H "Authorization: Bearer <toke
 
 ## 评估结果
 
-在 10 道跨领域测试题（知识库内 6 题 / 代码执行 2 题 / 知识库外 2 题）上，
+在 20 道跨领域测试题（知识库内 16 题 / 代码执行 2 题 / 知识库外 2 题）上，
 以「引用准确率」和「答案质量」两个指标评估：
 
 | 指标 | 优化前（无反思） | 优化后（有反思） |

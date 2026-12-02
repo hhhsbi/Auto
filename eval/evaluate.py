@@ -29,16 +29,28 @@ from dotenv import load_dotenv
 from openai import OpenAI
 
 from test_questions import TEST_QUESTIONS
-from main import build_graph
+from main import build_graph, ensure_knowledge_base
 
 load_dotenv()
 
 # 用 DeepSeek 充当"裁判模型"，做支撑性判断和答案质量打分
 JUDGE = OpenAI(
-    api_key=os.getenv("DEEPSEEK_API_KEY"),
-    base_url="https://api.deepseek.com",
+    api_key=os.getenv("EVAL_JUDGE_API_KEY") or os.getenv("DEEPSEEK_API_KEY"),
+    base_url=os.getenv("EVAL_JUDGE_BASE_URL", "https://api.deepseek.com"),
 )
-JUDGE_MODEL = "deepseek-chat"
+JUDGE_MODEL = os.getenv("EVAL_JUDGE_MODEL", "deepseek-chat")
+
+
+def _parse_json_object(raw: str) -> dict:
+    """裁判模型偶尔会在 JSON 外包 markdown/说明；失败时返回空 dict，避免整轮评估崩溃。"""
+    m = re.search(r"\{.*\}", raw or "", re.DOTALL)
+    if not m:
+        return {}
+    try:
+        data = json.loads(m.group())
+    except (json.JSONDecodeError, TypeError):
+        return {}
+    return data if isinstance(data, dict) else {}
 
 
 # =====================================================================
@@ -59,6 +71,15 @@ def run_pipeline(question: str) -> dict:
         "code_images": [],
         "execution_log": "",
         "review_score": None,
+        "user_role": None,
+        "user_department": None,
+        "chat_history": [],
+        "session_id": None,
+        "planner_iteration": 0,
+        "need_replan": False,
+        "awaiting_user": False,
+        "user_edit": None,
+        "intent": "",
     }
     return graph.invoke(initial_state)
 
@@ -98,8 +119,7 @@ def judge_support(report: str, search_results: list, valid_ids: list) -> int:
         temperature=0.0,
     )
     raw = resp.choices[0].message.content
-    m = re.search(r"\{.*\}", raw, re.DOTALL)
-    verdicts = json.loads(m.group()) if m else {}
+    verdicts = _parse_json_object(raw)
     return sum(1 for i in valid_ids if str(i) in verdicts and verdicts[str(i)] is True)
 
 
@@ -141,6 +161,14 @@ def citation_accuracy(report: str, search_results: list) -> dict:
 # =====================================================================
 # 3. 答案质量（LLM 按 rubric 打分，半自动）
 # =====================================================================
+def _as_score(value) -> float:
+    """裁判可能返回 4 / "4" / "4分"，统一转成 float，异常按 0 分。"""
+    if isinstance(value, (int, float)):
+        return float(value)
+    m = re.search(r"-?\d+(?:\.\d+)?", str(value))
+    return float(m.group()) if m else 0.0
+
+
 def answer_quality(question: str, report: str, sub_questions: list, ground_truth: list) -> dict:
     """
     答案质量：裁判模型按 4 个维度打分，每维 1-5 分。
@@ -174,9 +202,8 @@ def answer_quality(question: str, report: str, sub_questions: list, ground_truth
         temperature=0.0,
     )
     raw = resp.choices[0].message.content
-    m = re.search(r"\{.*\}", raw, re.DOTALL)
-    scores = json.loads(m.group()) if m else {}
-    total = sum(float(v) for v in scores.values()) if scores else 0.0
+    scores = _parse_json_object(raw)
+    total = sum(_as_score(v) for v in scores.values()) if scores else 0.0
     return {
         "dims": scores,
         "total": total,               # 满分 20
@@ -188,6 +215,7 @@ def answer_quality(question: str, report: str, sub_questions: list, ground_truth
 # 4. 主流程
 # =====================================================================
 def main():
+    ensure_knowledge_base()
     rows = []
     print("=" * 60)
     print("AutoResearch 评估开始")

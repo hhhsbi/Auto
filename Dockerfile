@@ -24,14 +24,16 @@ COPY --from=builder /install /usr/local
 # 拷贝项目代码
 COPY . .
 
-# 创建数据目录（Chroma 向量库 + SQLite + 上传文件）
-RUN mkdir -p /app/docs /app/chroma_data /app/uploads
+# 创建数据目录（Chroma 向量库 / SQLite / 上传文件 / 运行数据）
+RUN mkdir -p /app/docs /app/chroma_data /app/uploads /app/data
 
 # 环境变量默认值（生产部署时用 -e 或 docker-compose 覆盖）
+# DATA_DIR 指到持久卷，避免重建容器丢 users/audit/ingest 元数据。
 ENV DEEPSEEK_API_KEY="" \
     REDIS_HOST="redis" \
     REDIS_PORT="6379" \
     JWT_SECRET="" \
+    DATA_DIR="/app/data" \
     ENABLE_WEB_SEARCH="false"
 
 EXPOSE 8000

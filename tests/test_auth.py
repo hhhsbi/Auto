@@ -9,9 +9,8 @@ test_auth.py —— JWT 认证与 RBAC 单元测试
 
 不连真实 SQLite：mock get_user_by_username 返回假用户。
 """
-import time
 from datetime import datetime, timedelta, timezone
-from unittest.mock import patch, MagicMock
+from unittest.mock import patch
 
 import jwt as pyjwt
 import pytest

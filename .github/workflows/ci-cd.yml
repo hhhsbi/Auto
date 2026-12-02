@@ -39,10 +39,13 @@ jobs:
           cache-dependency-path: requirements.lock
 
       - name: Install dependencies
-        run: pip install -r requirements.lock
+        run: pip install -r requirements.lock -r requirements-dev.txt
 
       - name: Compile check（语法兜底）
-        run: python -m compileall -q app.py main.py rag.py cache.py auth.py ingest.py audit.py tracing.py
+        run: python -m compileall -q app.py main.py rag.py cache.py auth.py ingest.py audit.py tracing.py sandbox_runner.py
+
+      - name: Lint（pyflakes 级，低风险规则）
+        run: ruff check app.py main.py rag.py cache.py auth.py ingest.py audit.py tracing.py sandbox_runner.py tests
 
       - name: Run pytest
         env:

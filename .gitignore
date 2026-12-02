@@ -20,6 +20,13 @@ uploads/
 
 # 阶段1 文件处理元信息库
 ingest.db
+ingest.db-shm
+ingest.db-wal
+
+# 工作台本地布局/清单与项目内报告（不入代码仓库）
+.dsh-worktable/
+AutoResearch-项目体检看板.html
+AutoResearch-项目体检报告.md
 
 # 阶段5 Step 4 结构化日志文件
 logs/

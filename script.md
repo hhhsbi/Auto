@@ -59,7 +59,7 @@
 | 3:00-3:10 | 清缓存 `DELETE /cache/clear`，看 `/cache/stats` lru_size=0 | "看缓存——一级 LRU 在进程内，二级 Redis 跨进程共享。" |
 | 3:10-3:25 | alice `/search "猫的生活习性"` 第一次（耗时 X ms），第二次（耗时 X ms） | "同一个查询，第一次走 Chroma 向量检索，第二次直接命中 LRU——加速十几倍。" |
 | 3:25-3:35 | 展示 `/cache/stats` lru_retrieve_keys 增长 | "stats 接口能看到缓存规模、命中数、模型版本——key 里就含 role 和 model_version，权限或模型一变，key 自然就不同，等于自动失效。" |
-| 3:35-3:50 | 切到 RedisDesktopManager 看 `rag:emb:*:*:hr:5`、`rag:doc:*` 几个 key | "Redis 里能看到 key 命名空间——`rag:emb:{query_sha}:{model_version}:{role}:{top_k}` 是检索结果缓存，`rag:doc:{doc_id}` 是反向索引，文件重传时按这个 SET 精确找到要删的 key。" |
+| 3:35-3:50 | 切到 RedisDesktopManager 看 `rag:emb:v2:*:*:hr:hr:5`、`rag:doc:*` 几个 key | "Redis 里能看到 key 命名空间——`rag:emb:v2:{query_sha}:{model_version}:{role}:{department}:{top_k}` 是检索结果缓存，`rag:doc:{doc_id}` 是反向索引，文件重传时按这个 SET 精确找到要删的 key。" |
 | 3:50-4:10 | admin 重传 `docs/宠物百科.txt` 触发 `invalidate_doc` | "文件更新时按 doc_id 精确失效——不会全清缓存，只删关联到这份文档的 key。" |
 | 4:10-4:20 | 看 `/cache/stats` lru_retrieve_keys 从 1 降到 0 | "看，相关 key 被清掉了，下次查询会重新走 Chroma 拿新结果。" |
 | 4:20-4:30 | 跑 `python verify_cache.py` 展示 16/16 | "16 项验收全过：retrieve 加速 12 倍、/ask 加速 14 万倍、精确失效链路验证、全清接口验证。" |
@@ -87,7 +87,7 @@
 
 ### 如果被问"缓存怎么避免脏数据"
 
-"四件套：1) 文件更新按 doc_id 反向索引精确删；2) 权限/模型变更 key 里就带 role/model_version，一变 key 不同自然失效；3) `DELETE /cache/clear` 手动清；4) TTL 5 分钟兜底——即使漏删也不会永远脏。"
+"四件套：1) 文件更新按 doc_id 反向索引精确删；2) 权限/模型变更 key 里就带 role/department/model_version，一变 key 不同自然失效；3) `DELETE /cache/clear` 手动清；4) TTL 5 分钟兜底——即使漏删也不会永远脏。"
 
 ### 如果被问"为什么 Redis 用 protocol=2"
 

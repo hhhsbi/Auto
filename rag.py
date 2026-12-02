@@ -14,6 +14,9 @@ from cache import cache, EMBEDDING_MODEL_VERSION as _CACHE_EMBEDDING_VERSION
 # embedding 模型版本（与 cache.py 里 EMBEDDING_MODEL_VERSION 同款值；
 # 改模型时改这两处，cache key 里的 model_version 段自然变，全量缓存失效）
 EMBEDDING_MODEL_VERSION = "paraphrase-multilingual-MiniLM-L12-v2"
+# 模型最大输入 token：默认 256（模型支持到 512）。500 字切块仍可能超过 256，
+# 建议用 scripts/reindex_tokens.py 重建为 token 级切块后再改大。
+EMBEDDING_MAX_SEQ_LENGTH = int(os.getenv("EMBEDDING_MAX_SEQ_LENGTH", "256"))
 assert EMBEDDING_MODEL_VERSION == _CACHE_EMBEDDING_VERSION, "rag.EMBEDDING_MODEL_VERSION 与 cache.py 不一致，缓存会失效"
 
 # 项目根目录（绝对路径），保证从任何工作目录运行都能正确定位 docs/chroma_data。
@@ -22,7 +25,6 @@ BASE_DIR = Path(__file__).resolve().parent
 os.environ["HF_ENDPOINT"] = "https://hf-mirror.com"   # 添加这一行
 import chromadb  # Chroma 向量数据库，用于存储和检索文档向量
 from chromadb import Documents, EmbeddingFunction, Embeddings  # 自定义 embedding 函数的基类与类型注解
-from sentence_transformers import SentenceTransformer  # 加载本地 embedding 模型
 from openai import OpenAI  # OpenAI 兼容客户端，用于调用 DeepSeek API
 from dotenv import load_dotenv  # 从 .env 文件加载环境变量
 
@@ -33,21 +35,35 @@ from dotenv import load_dotenv  # 从 .env 文件加载环境变量
 # 加载 .env 文件中的环境变量（如 DEEPSEEK_API_KEY）
 load_dotenv()
 
-# 从环境变量获取 DeepSeek API Key，若不存在则报错
-DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY")
-if not DEEPSEEK_API_KEY:
-    raise ValueError("请设置 DEEPSEEK_API_KEY 环境变量")
+# 延迟创建 OpenAI 兼容客户端：import 阶段不要求 API Key，
+# 只有调用 ask_rag（旧的本地问答入口）时才校验。
+_client_openai = None
 
-# 初始化 DeepSeek 客户端，使用 OpenAI 兼容接口
-# base_url 指向 DeepSeek 的 API 端点
-client_openai = OpenAI(
-    api_key=DEEPSEEK_API_KEY,
-    base_url="https://api.deepseek.com"
-)
+
+def get_openai_client():
+    global _client_openai
+    if _client_openai is None:
+        api_key = os.getenv("DEEPSEEK_API_KEY")
+        if not api_key:
+            raise RuntimeError("请设置 DEEPSEEK_API_KEY 环境变量")
+        _client_openai = OpenAI(api_key=api_key, base_url="https://api.deepseek.com")
+    return _client_openai
 
 # 初始化一个多语言 Sentence-BERT 模型，用于将文本转换成向量（embedding）
-# 该模型支持中文，轻量且适合本地运行
-embed_model = SentenceTransformer('paraphrase-multilingual-MiniLM-L12-v2')
+# 该模型支持中文，轻量且适合本地运行。
+# 延迟加载：不在 import 时下载/加载模型，/health、配置校验、纯函数测试可以快速启动；
+# 第一次检索/入库时再加载（首次约十几秒）。
+_embed_model = None
+
+
+def get_embed_model():
+    global _embed_model
+    if _embed_model is None:
+        # 延迟 import：sentence_transformers 本身加载很重，import 阶段不引入
+        from sentence_transformers import SentenceTransformer
+        _embed_model = SentenceTransformer('paraphrase-multilingual-MiniLM-L12-v2')
+        _embed_model.max_seq_length = EMBEDDING_MAX_SEQ_LENGTH
+    return _embed_model
 
 
 # 自定义一个 embedding 函数类，供 Chroma 调用
@@ -64,7 +80,7 @@ class MyEmbeddingFunction(EmbeddingFunction):
 
     def __call__(self, input: Documents) -> Embeddings:
         # 参数名必须叫 input（不能叫 texts），否则 Chroma 校验签名时报错。
-        return embed_model.encode(input).tolist()
+        return get_embed_model().encode(input).tolist()
 
 
 # 初始化 Chroma 持久化客户端，数据存储在 ./chroma_data 目录
@@ -259,6 +275,38 @@ def delete_doc(doc_id):
     collection.delete(where={"doc_id": doc_id})
 
 
+def get_doc_chunk_ids(doc_id):
+    """返回某文档当前所有块的 ID（用于“先建新版、再删旧版”的原子切换）。"""
+    data = collection.get(where={"doc_id": doc_id}, include=["metadatas"])
+    return list(data.get("ids") or [])
+
+
+def promote_doc(staging_doc_id, doc_id):
+    """把 staging 块的 doc_id 元数据改成正式 doc_id，完成版本切换。
+
+    只改元数据，不重新向量化；调用方负责随后删除旧块。
+    """
+    data = collection.get(where={"doc_id": staging_doc_id}, include=["metadatas"])
+    ids = list(data.get("ids") or [])
+    metas = list(data.get("metadatas") or [])
+    if not ids:
+        return 0
+    new_metas = []
+    for meta in metas:
+        meta = dict(meta or {})
+        meta["doc_id"] = doc_id
+        new_metas.append(meta)
+    collection.update(ids=ids, metadatas=new_metas)
+    return len(ids)
+
+
+def delete_doc_ids(ids):
+    """按块 ID 精确删除（用于切换后清理旧版本，避免误删新版本）。"""
+    ids = list(ids or [])
+    for i in range(0, len(ids), 500):
+        collection.delete(ids=ids[i:i + 500])
+
+
 def index_documents(docs_dir):
     """
     扫描指定目录下的 .txt 和 .md 文件，切块后存入 Chroma 集合。
@@ -429,7 +477,7 @@ def ask_rag(query):
 
     # 3. 调用 DeepSeek API 生成回答
     # temperature 设为 0.2 较低，使输出更确定、更忠于提供的资料
-    response = client_openai.chat.completions.create(
+    response = get_openai_client().chat.completions.create(
         model="deepseek-chat",
         messages=[
             {"role": "user", "content": prompt}
